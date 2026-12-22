@@ -1,3 +1,18 @@
+const NON_TERMINAL_STATES = new Set([
+  "queued",
+  "waiting",
+  "pending",
+  "in_progress",
+]);
+
+const RUN_CONCLUSION_TO_STATE = {
+  success: "success",
+  failure: "failure",
+  timed_out: "failure",
+  startup_failure: "failure",
+  cancelled: "error",
+};
+
 export class GitHubService {
   constructor(authManager) {
     this.authManager = authManager;
@@ -60,22 +75,60 @@ export class GitHubService {
         }
       }
 
+      let status = latestStatus
+        ? {
+            state: latestStatus.state,
+            description: latestStatus.description,
+            target_url: latestStatus.target_url,
+            created_at: latestStatus.created_at,
+          }
+        : null;
+
+      // A workflow can finish without ever posting a final deployment status,
+      // leaving it stuck as queued/in_progress. The workflow run is the source of truth.
+      if (run_id && (!status || NON_TERMINAL_STATES.has(status.state))) {
+        const runState = await this.fetchRunState(repository, run_id, headers);
+        if (runState) {
+          status = { ...(status || {}), ...runState };
+        }
+      }
+
       return {
         ...deployment,
-        status: latestStatus
-          ? {
-              state: latestStatus.state,
-              description: latestStatus.description,
-              target_url: latestStatus.target_url,
-              created_at: latestStatus.created_at,
-            }
-          : null,
+        status,
         run_id,
         repository,
       };
     } catch (error) {
       console.error("Error fetching deployment:", error);
       throw error;
+    }
+  }
+
+  async fetchRunState(repository, run_id, headers) {
+    try {
+      const response = await fetch(
+        `https://api.github.com/repos/${repository.owner}/${repository.repo}/actions/runs/${run_id}`,
+        { headers }
+      );
+      if (!response.ok) {
+        return null;
+      }
+
+      const run = await response.json();
+      if (run.status !== "completed") {
+        return null;
+      }
+
+      const state = RUN_CONCLUSION_TO_STATE[run.conclusion] || "error";
+      return {
+        state,
+        description: `${state} (workflow run ${run.conclusion})`,
+        created_at: run.updated_at,
+      };
+    } catch (error) {
+      console.warn(`Failed to fetch workflow run ${run_id}:`, error);
+      return null;
     }
   }
 
